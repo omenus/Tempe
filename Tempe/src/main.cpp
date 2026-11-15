@@ -24,7 +24,7 @@ static constexpr uint8_t SOFTWARE_REVISION_MAJOR = 1;
 static constexpr uint8_t SOFTWARE_REVISION_SUPPLEMENTAL = 1; /* Page 81 has no separate patch field. */
 /* TX-only radio cannot answer page requests; repeat metadata in each 6-frame cycle. */
 static constexpr uint32_t COMMON_PAGE_INTERVAL = 6;
-static constexpr uint32_t BROADCAST_INTERVAL_MS = 5000;
+static constexpr uint32_t BROADCAST_INTERVAL_MS = 3000;
 static constexpr uint16_t BATTERY_VOLTAGE_MV = 4000;
 static int16_t MIN_TEMPERATURE_DECI_C;
 static int16_t MAX_TEMPERATURE_DECI_C;
@@ -37,6 +37,12 @@ static uint32_t last_broadcast_ms;
 static uint32_t broadcast_count;
 static uint8_t event_count;
 static bool transmitter_ready;
+
+static constexpr uint32_t TEMPERATURE_READ_INTERVAL_MS = 2000;
+static uint32_t last_temperature_read_ms = 0;
+const unsigned long retryIntervalMs = 1000;
+unsigned long lastRetryMs = 0;
+
 
 static void make_capability_page(uint8_t page[8])
 {
@@ -107,6 +113,7 @@ static void make_product_page(uint8_t page[8])
     page[7] = (uint8_t)(SERIAL_NUMBER >> 24);
 }
 
+float prev_temperature = 0.0f;
 static void read_temperature()
 {
     sensors.requestTemperatures();
@@ -114,6 +121,12 @@ static void read_temperature()
     Serial.print(temperatureC);
     Serial.println("ºC");
     if (temperatureC != DEVICE_DISCONNECTED_C) {
+        if (fabs(temperatureC - prev_temperature) >= 0.1f) {
+            prev_temperature = temperatureC;
+        } else {
+            temperature_valid = false;
+            return; // Skip updating if the change is less than 0.1ºC
+        }
         TEMPERATURE_CENTI_C = static_cast<int16_t>(lroundf(temperatureC * 100.0f));
         const int16_t temperatureDeciC = static_cast<int16_t>(lroundf(temperatureC * 10.0f));
         temperature_valid = true;
@@ -133,10 +146,16 @@ static void read_temperature()
     }
 }
 
-static constexpr uint32_t TEMPERATURE_READ_INTERVAL_MS = 2000;
-static uint32_t last_temperature_read_ms = 0;
-unsigned long lastRetryMs = 0;
-const unsigned long retryIntervalMs = 1000;
+static void get_cpu_temperature()
+{
+    float temp_core = temperatureRead();
+    if (temp_core > 0.0f) {
+        Serial.printf("CPU temperature: %.2f ºC\n", temp_core);
+    } else {
+        Serial.println("Error: Could not read CPU temperature");
+    }
+}
+
 
 void setup()
 {
@@ -170,21 +189,20 @@ void setup()
 
 void loop()
 {
+    const uint32_t now = millis();
     if (!transmitter_ready) {
-        if (millis() - lastRetryMs >= retryIntervalMs) {
-            lastRetryMs = millis();
+        if (now - lastRetryMs >= retryIntervalMs) {
+            lastRetryMs = now;
             // optional: retry transmitter setup here
         }
         return;
     }
 
-    const uint32_t now = millis();
-    if ((uint32_t)(now - last_temperature_read_ms) >= TEMPERATURE_READ_INTERVAL_MS) {
-        last_temperature_read_ms = now;
-        read_temperature();
-    }
+
+
     if ((uint32_t)(now - last_broadcast_ms) < BROADCAST_INTERVAL_MS)
         return;
+
     last_broadcast_ms = now;
 
     uint8_t page[8];
@@ -198,19 +216,23 @@ void loop()
     } else if (page_in_cycle == 3) {
         make_product_page(page);
     } else {
+       // if ((uint32_t)(now - last_temperature_read_ms) >= TEMPERATURE_READ_INTERVAL_MS) {
+            last_temperature_read_ms = now;
+            read_temperature();
+        //}
         if (!temperature_valid) {
             broadcast_count++;
             return;
         }
         make_temperature_page(event_count++, page);
+        Serial.printf("ANT temperature broadcast: %d centi-C, range %d..%d deci-C\n",
+            TEMPERATURE_CENTI_C, MIN_TEMPERATURE_DECI_C, MAX_TEMPERATURE_DECI_C);
     }
 
     const uint8_t response = ant_node_send_broadcast(&node, 0, page);
     if (response != ANT_RESPONSE_NO_ERROR)
         Serial.printf("ANT broadcast failed: 0x%02x\n", response);
-    else if (page[0] == 0x01)
-        Serial.printf("ANT temperature broadcast: %d centi-C, range %d..%d deci-C\n",
-            TEMPERATURE_CENTI_C, MIN_TEMPERATURE_DECI_C, MAX_TEMPERATURE_DECI_C);
 
+    Serial.printf("ANT broadcast count: %d\n", broadcast_count);
     broadcast_count++;
 }
